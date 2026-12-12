@@ -74,7 +74,7 @@ class Delta(unittest.TestCase):
                     "errors": [{"type": "NOT_FOUND", "path": ["r0"]}]}]
         out = tmp / "d.jsonl.gz"
         with mock.patch.object(kb, "graphql", side_effect=answers), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t"}):
-            kb.cmd_delta(argparse.Namespace(old=old, new=new, out=str(out)))
+            kb.cmd_delta(argparse.Namespace(old=old, new=new, out=str(out), renames_only=False))
         rows = {r["repo"]: r for r in map(json.loads, gzip.decompress(out.read_bytes()).decode().splitlines())}
         self.assertNotIn("status", rows["o/new"])
         self.assertEqual(rows["o/gone"]["status"], "unavailable")
@@ -199,11 +199,9 @@ class Sync(unittest.TestCase):
                       ["o/a", "o/b", "o/c"])
         self.assertEqual(self.indexed(), {"o/a", "o/b", "o/c"})
 
-    def test_missing_repo_keeps_existing_database(self):
-        self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age", [{"repo": "o/a"}])], ["o/a"])
-        with self.assertRaises(SystemExit):
-            self.run_sync([self.asset("base-20260102T000000.jsonl.gz.age", [{"repo": "o/a"}])], ["o/a", "o/b"])
-        self.assertEqual(self.indexed(), {"o/a"})
+    def test_star_without_record_is_indexed_as_missing(self):
+        self.run_sync([self.asset("base-20260102T000000.jsonl.gz.age", [{"repo": "o/a"}])], ["o/a", "o/b"])
+        self.assertEqual(self.status(), {"o/a": "starred", "o/b": "missing"})
 
 
     def test_reused_name_keeps_two_histories(self):
@@ -251,12 +249,45 @@ class Sync(unittest.TestCase):
 
 
     def test_star_with_known_id_but_no_record_is_missing(self):
-        self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age", [{"repo": "o/p", "id": 1}])], [("o/p", 1)])
-        with self.assertRaises(SystemExit):
-            self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age", [{"repo": "o/p", "id": 1}])],
-                          [("o/p", 1), ("o/p2", 2), ("x/p", 3)])
-        with self.assertRaises(SystemExit):
-            self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age", [{"repo": "o/p", "id": 1}])], [("o/p", 2)])
+        self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age", [{"repo": "o/p", "id": 1}])],
+                      [("o/p", 1), ("o/p2", 2), ("x/p", 3)])
+        self.assertEqual(sorted(self.db().execute("SELECT repo, gh_id, status FROM repo")),
+                         [("o/p", 1, "starred"), ("o/p2", 2, "missing"), ("x/p", 3, "missing")])
+        self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age", [{"repo": "o/p", "id": 1}])], [("o/p", 2)])
+        self.assertEqual(sorted(self.db().execute("SELECT repo, gh_id, status FROM repo")),
+                         [("o/p", 1, "unstarred"), ("o/p", 2, "missing")])
+
+    def write_stars(self, path, items):
+        path.write_text(json.dumps({"stars": [{"link": f"https://github.com/{n}", "id": i, "node_id": f"N{i}"}
+                                              for n, i in items]}), encoding="utf-8")
+        return path
+
+    def test_rename_of_a_row_without_id_reaches_the_new_name(self):
+        tmp = Path(tempfile.mkdtemp())
+        old = self.write_stars(tmp / "old.json", [("o/p", 1), ("o/k", 2)])
+        new = self.write_stars(tmp / "new.json", [("n/p", 1), ("o/k", 2)])
+        out = tmp / "d.jsonl.gz"
+        with mock.patch.object(kb, "graphql", side_effect=AssertionError("a rename needs no API call")):
+            kb.cmd_delta(argparse.Namespace(old=str(old), new=str(new), out=str(out), renames_only=False))
+        self.files["delta"] = out.read_bytes()
+        delta = {"name": "delta-20260102T000000.jsonl.gz.age", "size": len(self.files["delta"]),
+                 "browser_download_url": "delta"}
+        self.run_sync([self.asset("base-20260101T000000.jsonl.gz.age",
+                                  [{"repo": "o/p", "readme": "old"}, {"repo": "o/k"}]), delta],
+                      kb.load_entries(new))
+        rows = sorted(self.db().execute("SELECT repo, gh_id, status, readme, renamed_to FROM repo"))
+        self.assertEqual(rows, [("n/p", 1, "starred", "old", None), ("o/k", 2, "starred", "", None)])
+
+    def test_renames_only_skips_new_and_removed_stars(self):
+        tmp = Path(tempfile.mkdtemp())
+        old = self.write_stars(tmp / "old.json", [("o/p", 1), ("o/gone", 3)])
+        new = self.write_stars(tmp / "new.json", [("n/p", 1), ("o/new", 4)])
+        out = tmp / "d.jsonl.gz"
+        with mock.patch.object(kb, "graphql", side_effect=AssertionError("renames only")):
+            kb.cmd_delta(argparse.Namespace(old=str(old), new=str(new), out=str(out), renames_only=True))
+        rows = [json.loads(x) for x in gzip.decompress(out.read_bytes()).decode().splitlines()]
+        self.assertEqual([(r["repo"], r["id"], r["status"], r["renamed_to"]) for r in rows],
+                         [("o/p", 1, "renamed", "n/p")])
 
     def test_new_repository_under_a_renamed_name_reaches_the_index(self):
         tmp = Path(tempfile.mkdtemp())
@@ -276,7 +307,7 @@ class Sync(unittest.TestCase):
             return {"data": {"r0": repo("o/p", 2)}}
 
         with mock.patch.object(kb, "graphql", side_effect=answer), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t"}):
-            kb.cmd_delta(argparse.Namespace(old=str(old), new=str(new), out=str(out)))
+            kb.cmd_delta(argparse.Namespace(old=str(old), new=str(new), out=str(out), renames_only=False))
         self.assertEqual(len(sent), 1)
         self.assertIn('node(id:"N2")', sent[0])
         self.files["delta"] = out.read_bytes()

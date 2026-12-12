@@ -42,7 +42,7 @@ Output shape:
 
 The data lives in the `stars-kb` release as files encrypted with [age](https://age-encryption.org) to a post-quantum hybrid recipient (ML-KEM-768 + X25519, `age-keygen -pq`). The public recipient is `assets/stars-kb.pub`. Only the owner of the matching private key can read the files, and the private key is never stored in GitHub.
 
-- **Nightly** (`reach-for-the-stars.yml`): the repositories that are new since the previous `stars.json` are fetched through GraphQL, and the ones that left the list are checked and marked `unstarred`, `unavailable` or `renamed`. The batch is encrypted and uploaded as `delta-<timestamp>.jsonl.gz.age`.
+- **Nightly** (`reach-for-the-stars.yml`): the repositories that are new since the previous `stars.json` are fetched through GraphQL, and the ones that left the list are checked and marked `unstarred`, `unavailable` or `renamed`. A star that keeps its id under a new name is written as `renamed` too, without an API call. The batch is encrypted and uploaded as `delta-<timestamp>.jsonl.gz.age`.
 - **Rebase** (`stars-kb-rebase.yml`, manual): fetches every starred repository again, and uploads `base-<timestamp>.jsonl.gz.age`. Older files stay, so repositories that are no longer starred keep their data. Use it to refresh star counts and dates, or after replacing a lost key.
 - **Locally**, with the age CLI ≥ 1.3 and the Bitwarden CLI (`bw`) on `PATH`. The private key is the notes field of the Bitwarden item `stars-kb`; it is piped to age and never written to disk.
 
@@ -57,7 +57,7 @@ The data lives in the `stars-kb` release as files encrypted with [age](https://a
   python scripts/stars_kb.py stats
   ```
 
-  Nothing is dropped: every repository ever stored has a status, `starred`, `unstarred`, `unavailable` (GitHub answers "not found": deleted, made private or blocked) or `renamed`, shown by `search`, `show` and `stats`. Records are keyed by GitHub's repository id: the nightly run compares star lists by id, fetches repositories by their global id, and `sync` checks that every starred id has a record, so a name that another repository takes over after a rename keeps both histories and cannot hide a new star. If a starred repository is missing from the release, `sync` stops and leaves the local database unchanged.
+  Nothing is dropped: every repository ever stored has a status, `starred`, `unstarred`, `unavailable` (GitHub answers "not found": deleted, made private or blocked), `renamed` or `missing` (starred, but the release has no record of it), shown by `search`, `show` and `stats`. Records are keyed by GitHub's repository id: the nightly run compares star lists by id, fetches repositories by their global id, and `sync` checks that every starred id has a record, so a name that another repository takes over after a rename keeps both histories and cannot hide a new star. If a starred repository has no record in the release, `sync` indexes it as `missing` with its name and id, prints a warning and builds the database; the next nightly run or the rebase workflow fills the record in. To restore renames that an older nightly run did not record, run `delta --renames-only` between an older `stars.json` (from git history) and the current one, encrypt the output with `assets/stars-kb.pub` and upload it as a delta.
 
 The nightly run pushes `stars.json` only after its delta is in the release, and both workflows share one concurrency group, so a failed run is redone by the next one. A GraphQL batch with errors or missing repositories fails the run instead of writing a partial file.
 

@@ -2,11 +2,12 @@
 
 CI (GITHUB_TOKEN set; output is plain gzip, the workflow encrypts it with age):
   python scripts/stars_kb.py list --user NAME --out assets/data/stars.json
-  python scripts/stars_kb.py delta --old OLD.json --new assets/data/stars.json --out delta.jsonl.gz
+  python scripts/stars_kb.py delta --old OLD.json --new assets/data/stars.json --out delta.jsonl.gz [--renames-only]
   python scripts/stars_kb.py full --stars assets/data/stars.json --out base.jsonl.gz
 
 Local (needs the age CLI >= 1.3 and the private key):
   python scripts/stars_kb.py sync [--bw ITEM | --key PATH] [--repo OWNER/NAME] [--data DIR]
+      (a star with no record in the release is indexed with status MISSING and reported, not dropped)
   python scripts/stars_kb.py import --corpus corpus.jsonl [--data DIR]
   python scripts/stars_kb.py search "beat detection" [-n 20] [--strict] [--license MIT]
   python scripts/stars_kb.py show owner/repo
@@ -173,11 +174,21 @@ def cmd_delta(a):
     old_keys, cur_keys = {key(e) for e in old}, {key(e) for e in cur}
     new = [e for e in cur if key(e) not in old_keys]
     removed = [e for e in old if key(e) not in cur_keys]
-    print(f"new stars: {len(new)}, removed: {len(removed)}", file=sys.stderr)
-    if not new and not removed:
+    renamed = renamed_stars(old, cur) if by_id else []
+    print(f"new stars: {len(new)}, removed: {len(removed)}, renamed: {len(renamed)}", file=sys.stderr)
+    if a.renames_only:
+        new, removed = [], []
+    if not new and not removed and not renamed:
         return
-    token = os.environ["GITHUB_TOKEN"]
-    write_gz(fetch(new, token) + probe_removed(removed, token), a.out)
+    token = os.environ["GITHUB_TOKEN"] if new or removed else None
+    write_gz(fetch(new, token) + probe_removed(removed, token) + renamed, a.out)
+
+
+def renamed_stars(old, cur):
+    """A star that keeps its id under another name; without this record its old-name history never meets the new name."""
+    old_names = {e["id"]: e["repo"] for e in old}
+    return [mark(old_names[e["id"]], "renamed", id=e["id"], renamed_to=e["repo"])
+            for e in cur if e["id"] in old_names and old_names[e["id"]].lower() != e["repo"].lower()]
 
 
 def cmd_full(a):
@@ -225,9 +236,12 @@ def cmd_sync(a):
         print(f"{x['name']}: {len(kb.rows)} repos so far", file=sys.stderr)
     live = live_entries(f"https://raw.githubusercontent.com/{a.repo}/main/assets/data/stars.json")
     missing = kb.settle(live)
+    for e in missing:
+        kb.rows[f"missing:{e['id']}:{e['repo'].lower()}"] = {**BLANK, **mark(e["repo"], "missing", id=e["id"])}
     if missing:
-        sys.exit(f"{len(missing)} starred repositories are not in the release ({', '.join(missing[:5])}); "
-                 "local database left unchanged. Wait for the nightly run or run the rebase workflow.")
+        print(f"WARNING: {len(missing)} starred repositories have no record in the release, indexed as MISSING "
+              f"({', '.join(e['repo'] for e in missing[:5])}); the nightly run or the rebase workflow fills them in",
+              file=sys.stderr)
     rows = kb.rows
     corpus = data / "corpus.jsonl"
     with open(corpus, "w", encoding="utf-8") as f:
@@ -278,7 +292,7 @@ class Corpus:
             self.names.setdefault(r["repo"].lower(), key)
 
     def settle(self, live):
-        """Mark the records behind `live` starred and return the stars that have no record."""
+        """Mark the records behind `live` starred and return the live entries that have no record."""
         claimed, missing = set(), []
         for e in live:
             name = e["repo"].lower()
@@ -286,7 +300,7 @@ class Corpus:
             if key not in self.rows:
                 legacy = self.names.get(name)
                 if legacy not in self.rows or (e["id"] is not None and self.rows[legacy].get("id") is not None):
-                    missing.append(e["repo"])
+                    missing.append(e)
                     continue
                 key = legacy
                 if e["id"] is not None:
@@ -296,6 +310,7 @@ class Corpus:
             r = self.rows[key]
             if r["repo"].lower() != name:
                 r["renamed_from"], r["repo"] = r["repo"], e["repo"]
+            r.pop("renamed_to", None)
             r["status"] = "starred"
             claimed.add(key)
         for key, r in self.rows.items():
@@ -394,6 +409,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("list"); s.add_argument("--user", required=True); s.add_argument("--out", required=True)
     s = sub.add_parser("delta"); s.add_argument("--old"); s.add_argument("--new", required=True); s.add_argument("--out", required=True)
+    s.add_argument("--renames-only", action="store_true", help="write only renames found between --old and --new")
     s = sub.add_parser("full"); s.add_argument("--stars", required=True); s.add_argument("--out", required=True)
     s = sub.add_parser("sync"); s.add_argument("--repo", default="PhysShell/reach-for-the-stars")
     k = s.add_mutually_exclusive_group(); k.add_argument("--key"); k.add_argument("--bw", default="stars-kb")
